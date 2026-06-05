@@ -2,89 +2,135 @@
 
 ## System overview
 
-Research Orchestrator Agent coordinates a structured research workflow from user question to verified answer.
+Research Orchestrator Agent coordinates a five-stage research workflow from a user question to a verified, cited answer.
 
 ```text
-User Research Question
-        |
-        v
-Research Planner
-        |
-        v
-Query Generator
-        |
-        v
-Retrieval Layer
-        |
-        v
-Source Evaluator
-        |
-        v
-Evidence Store
-        |
-        v
-Synthesis Agent
-        |
-        v
-Verification Agent
-        |
-        v
-Cited Final Answer
+ResearchQuestion
+        │
+        ▼
+  ResearchPlanner  ──────────────────────────► ResearchPlan
+        │                                      (subquestions, assumptions, scope)
+        ▼
+   RetrieverBase
+  (MockRetriever)  ──────────────────────────► list[Evidence]
+        │
+        ▼
+ EvidenceEvaluator ──────────────────────────► Evidence with EvidenceScore
+        │                                      (relevance · credibility ·
+        │                                       freshness · specificity · independence)
+        ▼
+ ReportSynthesizer ──────────────────────────► ResearchReport
+        │                                      (summary · findings · citations · limitations)
+        ▼
+  ClaimVerifier   ──────────────────────────► VerificationSummary
+                                               (support rate · unsupported claims)
 ```
 
 ## Core components
 
-### Research Planner
-Transforms a user question into a research plan with subquestions, assumptions, required evidence, and verification criteria.
+### ResearchPlanner (`planner.py`)
 
-### Query Generator
-Creates targeted search or retrieval queries for each subquestion.
+Transforms a `ResearchQuestion` into a `ResearchPlan` with five typed subquestions:
 
-### Retrieval Layer
-Connects to search APIs, document stores, vector databases, local files, or academic corpora.
+1. Baseline state of knowledge
+2. Supporting arguments and evidence
+3. Counterarguments and limitations
+4. Claims requiring citation
+5. Remaining gaps and uncertainty
 
-### Source Evaluator
-Scores evidence based on relevance, credibility, freshness, specificity, and conflict with other sources.
+Each subquestion carries required evidence types and verification criteria. The current implementation is rule-based for determinism; a production planner delegates to a structured-output LLM while keeping the same interface.
 
-### Evidence Store
-Keeps source snippets, metadata, citation references, and extracted claims.
+### RetrieverBase / MockRetriever (`retrieval.py`)
 
-### Synthesis Agent
-Composes a structured answer grounded in retrieved evidence.
+`RetrieverBase` defines the retrieval interface: `retrieve(query, top_k) → list[Evidence]`.
 
-### Verification Agent
-Checks whether each major claim is supported, flags uncertainty, and detects missing evidence.
+`MockRetriever` implements it with a deterministic in-memory corpus of eight documents and keyword-overlap scoring. Replaceable with any backend (vector store, web search, academic API) without touching the rest of the pipeline.
 
-### Citation Manager
-Maintains traceable links between final claims and source evidence.
+### EvidenceEvaluator (`evidence.py`)
+
+Scores each `Evidence` item on five dimensions:
+
+| Dimension    | Proxy method                        | Weight |
+|--------------|-------------------------------------|--------|
+| Relevance    | Keyword overlap with query          | 35%    |
+| Credibility  | Source-type lookup table            | 25%    |
+| Freshness    | Linear decay from publication date  | 15%    |
+| Specificity  | Numeric density + quantitative cues | 15%    |
+| Independence | Source-domain diversity             | 10%    |
+
+The weighted composite score is used as the gate for inclusion in the report.
+
+### ReportSynthesizer (`synthesis.py`)
+
+Assembles a `ResearchReport` from a `ResearchPlan` and scored evidence:
+
+- **Findings**: best-scoring evidence per subquestion
+- **Citations**: deduplicated source list with quotes
+- **Limitations**: uncovered subquestions, low-credibility sources, thin evidence
+- **Executive summary**: grounding statistics and pointers to limitations
+
+Template-based for determinism; a production version uses an LLM with the evidence set as RAG context.
+
+### ClaimExtractor / ClaimVerifier (`verification.py`)
+
+`ClaimExtractor` splits synthesized text into atomic `Claim` objects (sentence-splitting proxy for an LLM extractor).
+
+`ClaimVerifier` checks each claim against stored evidence using keyword overlap and classifies it as:
+
+- `SUPPORTED` — strong overlap (≥ 0.40)
+- `PARTIALLY_SUPPORTED` — weak overlap (≥ 0.15)
+- `UNSUPPORTED` — no evidence match
+- `CONTRADICTED` — reserved for semantic contradiction detection
+
+`verify_report()` produces a `VerificationSummary` with support rate and per-claim results.
+
+## Data model hierarchy
+
+```
+ResearchQuestion
+    └── ResearchPlan
+            └── SubQuestion[]
+
+Evidence
+    ├── SourceMetadata
+    └── EvidenceScore  (relevance, credibility, freshness, specificity, independence)
+
+ResearchReport
+    ├── findings[]
+    ├── citations[]  (CitationEntry)
+    ├── limitations[]
+    ├── evidence_used[]
+    └── verification_summary  (VerificationSummary)
+                └── results[]  (VerificationResult)
+                        └── Claim
+```
 
 ## Reliability principles
 
-- Separate planning from synthesis
-- Store evidence before answer generation
-- Distinguish claims from sources
-- Verify final answers against evidence
-- Flag uncertainty instead of hallucinating
-- Prefer source diversity and freshness
-- Make citation coverage measurable
+- **Plan before synthesizing**: subquestions are fixed before any retrieval occurs.
+- **Score before including**: evidence below the composite threshold is excluded from the report.
+- **Cite every finding**: each finding traces to the evidence item that supports it.
+- **Surface gaps explicitly**: uncovered subquestions and low-credibility sources become report limitations.
+- **Verify after synthesis**: claims in the final answer are checked against the evidence store.
+- **Separate concerns**: each stage is independently testable and swappable.
+
+## Extension points
+
+| Current implementation     | Production replacement                          |
+|----------------------------|-------------------------------------------------|
+| Rule-based planner         | Structured-output LLM (same interface)          |
+| Keyword-overlap retriever  | Vector store / semantic search                  |
+| Template-based synthesizer | LLM with RAG context (same interface)           |
+| Keyword-overlap verifier   | LLM-as-judge with entailment prompt             |
+| Sentence-split extractor   | LLM claim extraction with structured output     |
 
 ## Evaluation dimensions
 
-- Citation precision
-- Citation recall
-- Unsupported claim rate
-- Source relevance
-- Answer completeness
-- Conflict handling
-- Freshness awareness
-- Hallucination resistance
-
-## Future extensions
-
-- Academic paper mode
-- Web research mode
-- Local document mode
-- Multi-hop question answering
-- Claim-level verification
-- Research memory
-- Benchmark dataset for research quality
+- Citation precision: do cited sources support their claims?
+- Citation recall: are major claims cited?
+- Unsupported claim rate: `VerificationSummary.unsupported_rate`
+- Support rate: `VerificationSummary.support_rate`
+- Source quality: composite evidence score distribution
+- Coverage: fraction of subquestions with supporting evidence
+- Conflict handling: contradicted claims surfaced vs. smoothed over
+- Freshness: mean freshness score across evidence used
